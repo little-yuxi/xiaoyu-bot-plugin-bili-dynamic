@@ -161,6 +161,8 @@ test('setup 注册定时任务、设置页与路由', async () => {
   assert.equal(sent.pages[0].slug, 'settings')
   assert.equal(sent.pages[0].nav, 'more')
   assert.match(sent.pages[0].html, /B 站动态推送/)
+  assert.match(sent.pages[0].html, /监控账号/)
+  assert.match(sent.pages[0].html, /添加监控账号/)
   const routes = sent.routes.map((r) => `${r.method} ${r.pattern}`)
   assert.deepEqual(routes, ['GET /settings', 'POST /settings', 'POST /test-cookie', 'POST /run'])
 
@@ -173,15 +175,56 @@ test('setup 注册定时任务、设置页与路由', async () => {
   const saved = await postSettings({
     body: {
       cookie: 'SESSDATA=abc; bili_jct=def',
-      accounts: [{ uid: '401742377', enabled: true, groups: '385038444, 123' }],
+      accounts: before.accounts.map((a, i) => i === 0
+        ? { uid: a.uid, name: a.name, enabled: true, groups: '385038444, 123' }
+        : { uid: a.uid, name: a.name, enabled: false, groups: [] }),
     },
   })
   assert.equal(saved.cookieSet, true)
   const after = await getSettings()
+  assert.equal(after.accounts.length, 4)
   assert.deepEqual(after.accounts[0].groups, ['385038444'])
   const tested = await testCookie()
   assert.equal(tested.valid, true)
   assert.match(tested.message, /Cookie 有效/)
+})
+
+test('设置页可以添加、删除与开关监控账号', async () => {
+  const { ctx, sent } = makeCtx()
+  await plugin.setup(ctx)
+  const getSettings = sent.routes[0].handler
+  const postSettings = sent.routes[1].handler
+
+  const before = await getSettings()
+  const added = await postSettings({
+    body: {
+      accounts: [
+        ...before.accounts.map((a, i) => ({ uid: a.uid, name: a.name, enabled: i === 0, groups: [] })),
+        { uid: '123456789', name: '测试账号', enabled: true, groups: '873415867' },
+      ],
+    },
+  })
+  assert.equal(added.ok, true)
+  const withNew = await getSettings()
+  assert.equal(withNew.accounts.length, 5)
+  assert.equal(withNew.accounts[4].name, '测试账号')
+  assert.deepEqual(withNew.accounts[4].groups, ['873415867'])
+
+  const removed = await postSettings({
+    body: { accounts: withNew.accounts.filter((a) => a.uid !== '401742377' && a.uid !== '123456789').map((a) => ({ uid: a.uid, name: a.name, enabled: a.enabled, groups: a.groups })) },
+  })
+  assert.equal(removed.ok, true)
+  const afterRemove = await getSettings()
+  assert.equal(afterRemove.accounts.length, 3)
+  assert.ok(!afterRemove.accounts.some((a) => a.uid === '401742377'))
+  assert.ok(!afterRemove.accounts.some((a) => a.uid === '123456789'))
+
+  const badUid = await postSettings({ body: { accounts: [{ uid: 'abc', name: '坏账号' }] } })
+  assert.equal(badUid.ok, false)
+  assert.match(badUid.error, /UID 必须是数字/)
+  const dupUid = await postSettings({ body: { accounts: [{ uid: '401742377', name: '甲' }, { uid: '401742377', name: '乙' }] } })
+  assert.equal(dupUid.ok, false)
+  assert.match(dupUid.error, /重复/)
 })
 
 test('runOnce：首次只记录不补发，新动态过滤抽奖后发链接', async () => {

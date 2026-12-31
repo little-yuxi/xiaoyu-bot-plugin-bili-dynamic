@@ -1,7 +1,7 @@
 {
   "name": "xiaoyu-bot-plugin-bili-dynamic",
-  "version": "0.2.0",
-  "description": "自动检查原神、崩坏：星穹铁道、绝区零、星布谷地的 B 站官方动态，把图文卡片推送到 QQ 群",
+  "version": "0.3.0",
+  "description": "自动检查 B 站账号（默认原神、崩坏：星穹铁道、绝区零、星布谷地官方账号）的动态，把图文卡片推送到 QQ 群",
   "type": "module",
   "license": "Apache-2.0",
   "homepage": "https://github.com/little-yuxi/xiaoyu-bot-plugin-bili-dynamic",

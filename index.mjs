@@ -13,6 +13,8 @@ import { settingsPageHtml } from './lib/settings-page.mjs'
 const CHECK_INTERVAL_MS = 60 * 1000
 const SEEN_LIMIT = 40
 const MAX_GROUPS = 10
+const MAX_ACCOUNTS = 30
+const MAX_ACCOUNT_NAME = 30
 
 let running = false
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -28,17 +30,50 @@ export function normalizeGroups(value) {
   return out
 }
 
+// 账号列表：新格式是数组（可增删），旧格式是 { uid: { enabled, groups } } 映射，读的时候自动转过来
+function normalizeAccounts(value) {
+  if (Array.isArray(value)) {
+    const out = []
+    const seen = new Set()
+    for (const item of value) {
+      if (!item || typeof item !== 'object') continue
+      const uid = String(item.uid ?? '').trim()
+      if (!/^\d{1,20}$/.test(uid) || seen.has(uid)) continue
+      const fallback = DEFAULT_ACCOUNTS.find((a) => a.uid === uid)
+      const name = String(item.name ?? fallback?.name ?? '').trim().slice(0, MAX_ACCOUNT_NAME) || `账号 ${uid}`
+      out.push({ uid, name, enabled: item.enabled !== false, groups: normalizeGroups(item.groups) })
+      seen.add(uid)
+    }
+    return out
+  }
+  if (value && typeof value === 'object') {
+    return DEFAULT_ACCOUNTS.map((account) => {
+      const raw = value[account.uid]
+      if (raw && typeof raw === 'object') {
+        return {
+          uid: account.uid,
+          name: account.name,
+          enabled: raw.enabled !== false,
+          groups: normalizeGroups(raw.groups),
+        }
+      }
+      return { uid: account.uid, name: account.name, enabled: raw !== false, groups: [] }
+    })
+  }
+  return DEFAULT_ACCOUNTS.map((account) => ({
+    uid: account.uid,
+    name: account.name,
+    enabled: true,
+    groups: [],
+  }))
+}
+
 async function getSettings(ctx) {
   const stored = (await ctx.storage.get('settings')) || {}
-  const accounts = {}
-  for (const account of DEFAULT_ACCOUNTS) {
-    const raw = stored?.accounts?.[account.uid] || {}
-    accounts[account.uid] = {
-      enabled: raw.enabled !== false,
-      groups: normalizeGroups(raw.groups),
-    }
+  return {
+    cookie: normalizeCookie(stored?.cookie || ''),
+    accounts: normalizeAccounts(stored?.accounts),
   }
-  return { cookie: normalizeCookie(stored?.cookie || ''), accounts }
 }
 
 export async function pushDynamics(ctx, account, dyns, groups) {
@@ -88,14 +123,17 @@ export async function runOnce(ctx) {
       ctx.logger?.warn?.('B站动态推送：还没有配置 Cookie，跳过本轮')
       return { error: '还没有配置 B 站 Cookie，先到插件设置页保存 Cookie', results: [] }
     }
+    if (!settings.accounts.length) {
+      ctx.logger?.warn?.('B站动态推送：还没有添加监控账号，跳过本轮')
+      return { error: '还没有添加监控账号，先到插件设置页添加要推送的 B 站账号', results: [] }
+    }
     const seen = (await ctx.storage.get('seen')) || {}
     const statusMap = (await ctx.storage.get('status')) || {}
     let seenChanged = false
     const results = []
 
-    for (const account of DEFAULT_ACCOUNTS) {
-      const conf = settings.accounts[account.uid]
-      if (!conf.enabled) continue
+    for (const account of settings.accounts) {
+      if (!account.enabled) continue
       const st = {
         at: new Date().toISOString(),
         ok: false,
@@ -126,7 +164,7 @@ export async function runOnce(ctx) {
           if (isLotteryDynamic(dyn)) st.filtered += 1
           else toPush.push(dyn)
         }
-        const groups = conf.groups
+        const groups = account.groups
         if (toPush.length && groups.length) {
           const sent = await pushDynamics(ctx, account, toPush, groups)
           st.pushed = sent.sent > 0 ? toPush.length : 0
@@ -179,7 +217,7 @@ export default {
     }
 
     if (ctx.web && typeof ctx.web.page === 'function' && typeof ctx.web.route === 'function') {
-      ctx.web.page({ slug: 'settings', title: 'B 站动态推送', nav: 'more', html: settingsPageHtml() })
+      ctx.web.page({ slug: 'settings', title: 'B 站动态推送设置', nav: 'more', html: settingsPageHtml() })
 
       ctx.web.route('GET', '/settings', async () => {
         const settings = await getSettings(ctx)
@@ -188,11 +226,11 @@ export default {
           ok: true,
           cookieSet: Boolean(settings.cookie),
           running,
-          accounts: DEFAULT_ACCOUNTS.map((account) => ({
+          accounts: settings.accounts.map((account) => ({
             uid: account.uid,
             name: account.name,
-            enabled: settings.accounts[account.uid].enabled,
-            groups: settings.accounts[account.uid].groups,
+            enabled: account.enabled,
+            groups: account.groups,
             status: statusMap[account.uid] || null,
           })),
         }
@@ -201,28 +239,41 @@ export default {
       ctx.web.route('POST', '/settings', async ({ body } = {}) => {
         const settings = await getSettings(ctx)
         const input = body || {}
-        if (typeof input.cookie === 'string' && input.cookie.trim()) {
+        if (input.clearCookie === true) {
+          settings.cookie = ''
+        } else if (typeof input.cookie === 'string' && input.cookie.trim()) {
           settings.cookie = normalizeCookie(input.cookie)
         }
-        if (input.clearCookie === true) settings.cookie = ''
         if (Array.isArray(input.accounts)) {
+          const accounts = []
+          const seenUids = new Set()
           for (const item of input.accounts) {
-            const uid = String(item?.uid || '')
-            if (!DEFAULT_ACCOUNTS.some((a) => a.uid === uid)) continue
-            settings.accounts[uid] = {
+            const uid = String(item?.uid ?? '').trim()
+            const name = String(item?.name ?? '').trim()
+            if (!/^\d{1,20}$/.test(uid)) return { ok: false, error: 'B 站 UID 必须是数字' }
+            if (!name) return { ok: false, error: '账号名称不能为空' }
+            if (name.length > MAX_ACCOUNT_NAME) return { ok: false, error: `账号名称最多 ${MAX_ACCOUNT_NAME} 个字` }
+            if (seenUids.has(uid)) return { ok: false, error: `B 站 UID 重复：${uid}` }
+            if (accounts.length >= MAX_ACCOUNTS) return { ok: false, error: `最多监控 ${MAX_ACCOUNTS} 个账号` }
+            seenUids.add(uid)
+            accounts.push({
+              uid,
+              name,
               enabled: item.enabled !== false,
               groups: normalizeGroups(item.groups),
-            }
+            })
           }
+          settings.accounts = accounts
         }
         await ctx.storage.set('settings', settings)
-        return { ok: true, cookieSet: Boolean(settings.cookie) }
+        return { ok: true, cookieSet: Boolean(settings.cookie), accounts: settings.accounts }
       })
 
       ctx.web.route('POST', '/test-cookie', async () => {
         const settings = await getSettings(ctx)
         if (!settings.cookie) return { ok: true, valid: false, message: '还没有保存 Cookie' }
-        const account = DEFAULT_ACCOUNTS.find((a) => settings.accounts[a.uid].enabled) || DEFAULT_ACCOUNTS[0]
+        const account = settings.accounts.find((a) => a.enabled) || settings.accounts[0]
+        if (!account) return { ok: true, valid: false, message: '还没有添加监控账号' }
         try {
           const json = await fetchFeed(ctx, account.uid, settings.cookie)
           if (json?.code === 0) {
